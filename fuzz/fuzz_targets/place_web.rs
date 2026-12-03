@@ -29,6 +29,7 @@ fuzz_target!(|input: (bool, String, String, Vec<u8>)| {
     let ctx = Context {
         current: Place::new(1.0, 2.0, "X").expect("valid"),
         source: PlaceSource::Network,
+        saved: weathertrack_core::saved::SavedPlaces::default(),
     };
     let method = if post { Method::Post } else { Method::Get };
     let r = route(&Request::new(method, &uri, &body), &ctx, &Fixed(found));

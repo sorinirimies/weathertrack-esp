@@ -24,6 +24,7 @@ fuzz_target!(|input: (String, String, u8, u8, u8, bool, bool)| {
         offline,
         refreshing: !offline,
         theme: usize::from(tab),
+        place: Default::default(),
     };
     render(area, &mut buf, &vm, &state);
     assert_eq!(buf.area, area);
