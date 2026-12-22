@@ -2,15 +2,15 @@
 //! WeatherTrack TUI — entry point.
 //! Hardware init, splash, then Elm event loop.
 
-mod ui;
+mod splash;
 
 use weathertrack_core::app;
+use weathertrack_core::place::Place;
 use weathertrack_core::{FORECAST_DAYS, REFRESH_MS};
-use weathertrack_hal::{led, net, nvs, sd, wifi};
+use weathertrack_hal::webconfig::PlaceServer;
+use weathertrack_hal::{led, net, nvs, place, sd, wifi};
 
-use embedded_graphics::{
-    draw_target::DrawTarget, mono_font::ascii::FONT_10X20, pixelcolor::Rgb565, prelude::*,
-};
+use embedded_graphics::{draw_target::DrawTarget, pixelcolor::Rgb565, prelude::*};
 use esp_idf_hal::{
     delay::FreeRtos,
     gpio::{AnyIOPin, PinDriver},
@@ -28,8 +28,10 @@ use mipidsi::{
     options::{ColorInversion, ColorOrder, Orientation, Rotation},
     Builder,
 };
-use mousefood::prelude::*;
+use mousefood::{fonts, EmbeddedBackend, EmbeddedBackendConfig};
 use ratatui::Terminal;
+use weathertrack_tui_ui::{UiState, HOURS};
+use weathertrack_view::ViewModel;
 use ws2812_esp32_rmt_driver::driver::Ws2812Esp32RmtDriver;
 
 const WIFI_SSID: &str = env!("WIFI_SSID");
@@ -41,6 +43,18 @@ const DEFAULTS: nvs::ConfigDefaults = nvs::ConfigDefaults {
     lon: 23.60,
     location: "Cluj-Napoca",
 };
+
+/// Give the web dashboard the latest weather.
+fn publish(server: &Option<PlaceServer>, view: &ViewModel) {
+    if let Some(s) = server {
+        s.set_view(view.clone());
+    }
+}
+
+/// NVS key of the selected colour theme.
+const THEME_KEY: &str = "theme";
+/// Holding BOOT this long (ms) changes the theme instead of the page.
+const HOLD_MS: u32 = 800;
 
 fn main() {
     esp_idf_svc::sys::link_patches();
@@ -96,24 +110,42 @@ fn main() {
         .unwrap();
 
     // ── Splash ──────────────────────────────────────────────────────
-    ui::splash::draw_init(&mut display);
-    ui::splash::draw_status(&mut display, 0, "Display OK", Rgb565::GREEN);
+    splash::draw_init(&mut display);
+    splash::draw_status(&mut display, 0, "Display OK", Rgb565::GREEN);
 
     // ── NVS config ──────────────────────────────────────────────────
-    ui::splash::draw_status(&mut display, 1, "Reading config...", Rgb565::WHITE);
+    splash::draw_status(&mut display, 1, "Reading config...", Rgb565::WHITE);
     let mut nvs_store = EspNvs::new(nvs_part.clone(), "wtrack", true).unwrap();
     let mut cfg = nvs::load_config(&nvs_store, &DEFAULTS);
+    // config.toml (baked in at build time) wins over stale values left in NVS by an older flash.
+    if !WIFI_SSID.is_empty() {
+        cfg.ssid = WIFI_SSID.to_string();
+        cfg.pass = WIFI_PASS.to_string();
+    }
+    // The place follows the network (IP geolocation, every boot); `config.toml` pins one only with
+    // `[location] fixed = true`. Without a lookup the last known place (NVS) or the config one is used.
+    let configured = weathertrack_core::location::pinned_location(
+        option_env!("DEFAULT_LAT"),
+        option_env!("DEFAULT_LON"),
+        option_env!("DEFAULT_LOCATION"),
+        option_env!("LOCATION_FIXED"),
+    );
+    let pinned = configured
+        .as_ref()
+        .and_then(|(lat, lon, name)| Place::new(*lat, *lon, name));
+    let default_place =
+        Place::new(DEFAULTS.lat, DEFAULTS.lon, DEFAULTS.location).expect("a valid default place");
     if !cfg.from_nvs {
         nvs::save_config(&mut nvs_store, &cfg);
-        ui::splash::draw_status(&mut display, 1, "Using defaults", Rgb565::YELLOW);
+        splash::draw_status(&mut display, 1, "Using defaults", Rgb565::YELLOW);
     } else {
-        ui::splash::draw_status(&mut display, 1, "Config OK", Rgb565::GREEN);
+        splash::draw_status(&mut display, 1, "Config OK", Rgb565::GREEN);
     }
 
     // ── Load cached weather (instant boot display) ──────────────────
     let mut model = app::Model::new(&cfg.location, cfg.lat, cfg.lon);
-    if let Some(snapshot) = nvs::cache_load(&nvs_store) {
-        ui::splash::draw_status(&mut display, 2, "Cached weather loaded", Rgb565::GREEN);
+    if let Some(snapshot) = nvs::cache_load(&nvs_store).filter(|s| s.location == cfg.location) {
+        splash::draw_status(&mut display, 2, "Cached weather loaded", Rgb565::GREEN);
         log::info!("Showing cached weather from {}", snapshot.timestamp);
         let cached_current = snapshot.to_current_weather();
         // Build a minimal forecast from cache
@@ -133,7 +165,7 @@ fn main() {
     // ── SD card check ───────────────────────────────────────────────
     let has_sd = sd::available();
     if has_sd {
-        ui::splash::draw_status(&mut display, 2, "SD card detected", Rgb565::GREEN);
+        splash::draw_status(&mut display, 2, "SD card detected", Rgb565::GREEN);
         // Try loading full forecast from SD
         if let Some(json) = sd::load_forecast() {
             if let Ok(f) = weathertrack_core::cache::deserialize_forecast(&json) {
@@ -144,53 +176,59 @@ fn main() {
     }
 
     // ── WiFi ────────────────────────────────────────────────────────
-    ui::splash::draw_status(&mut display, 2, "Connecting WiFi...", Rgb565::WHITE);
+    splash::draw_status(&mut display, 2, "Connecting WiFi...", Rgb565::WHITE);
     led::set_led(255, 165, 0, &mut led_drv);
     let _wifi = wifi::connect(p.modem, sys_loop, nvs_part, &cfg.ssid, &cfg.pass).unwrap();
-    ui::splash::draw_status(
+    splash::draw_status(
         &mut display,
         2,
         &format!("WiFi OK: {}", cfg.ssid),
         Rgb565::GREEN,
     );
 
-    // ── Geolocation ─────────────────────────────────────────────────
-    let is_default = (cfg.lat - DEFAULTS.lat).abs() < 0.01 && (cfg.lon - DEFAULTS.lon).abs() < 0.01;
-    if !cfg.from_nvs || is_default {
-        ui::splash::draw_status(&mut display, 3, "Detecting location...", Rgb565::WHITE);
-        if let Ok(loc) = net::fetch_ip_location() {
-            cfg.lat = loc.latitude;
-            cfg.lon = loc.longitude;
-            cfg.location = loc.name.clone();
-            nvs::save_config(&mut nvs_store, &cfg);
-            app::update(
-                &mut model,
-                app::Msg::LocationDetected {
-                    name: loc.name,
-                    lat: loc.latitude,
-                    lon: loc.longitude,
-                },
-            );
-            ui::splash::draw_status(
-                &mut display,
-                3,
-                &format!("Loc: {}", cfg.location),
-                Rgb565::GREEN,
-            );
-        } else {
-            ui::splash::draw_status(&mut display, 3, "Using default location", Rgb565::YELLOW);
-        }
-    } else {
-        ui::splash::draw_status(
-            &mut display,
-            3,
-            &format!("Loc: {}", cfg.location),
-            Rgb565::GREEN,
+    // ── Place: pinned > your search > the network > the last known one ──
+    splash::draw_status(&mut display, 3, "Finding your place...", Rgb565::WHITE);
+    let mut choice = place::load_choice(&nvs_store);
+    let (current, mut source) = place::resolve(
+        pinned.clone(),
+        &choice,
+        Place::new(cfg.lat, cfg.lon, &cfg.location),
+        default_place.clone(),
+    );
+    if (current.lat, current.lon, current.name.as_str()) != (model.lat, model.lon, model.location.as_str()) {
+        app::update(
+            &mut model,
+            app::Msg::LocationDetected {
+                name: current.name.clone(),
+                lat: current.lat,
+                lon: current.lon,
+            },
         );
     }
+    (cfg.lat, cfg.lon, cfg.location) = (current.lat, current.lon, current.name.clone());
+    nvs::save_config(&mut nvs_store, &cfg);
+    model.place_source = source;
+    // The page where the place can be changed (type a city on a phone).
+    let server = match PlaceServer::start(current.clone(), source, place::load_saved(&nvs_store)) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            log::warn!("place page not started: {e}");
+            None
+        }
+    };
+    if let (Some(_), Ok(ip)) = (&server, _wifi.wifi().sta_netif().get_ip_info()) {
+        model.config_url = Some(format!("http://{}/", ip.ip));
+    }
+    publish(&server, &ViewModel::from_model(&model, HOURS));
+    splash::draw_status(
+        &mut display,
+        3,
+        &format!("Loc: {}", cfg.location),
+        Rgb565::GREEN,
+    );
 
     // ── Initial weather fetch ───────────────────────────────────────
-    ui::splash::draw_status(&mut display, 4, "Fetching weather...", Rgb565::WHITE);
+    splash::draw_status(&mut display, 4, "Fetching weather...", Rgb565::WHITE);
     led::set_led(0, 0, 255, &mut led_drv);
 
     match net::fetch_weather(cfg.lat, cfg.lon, FORECAST_DAYS) {
@@ -208,12 +246,12 @@ fn main() {
                 }
             }
             app::update(&mut model, app::Msg::WeatherLoaded(Box::new(f)));
-            ui::splash::draw_status(&mut display, 4, "Weather OK", Rgb565::GREEN);
+            splash::draw_status(&mut display, 4, "Weather OK", Rgb565::GREEN);
             led::set_led(0, 255, 0, &mut led_drv);
         }
         Err(e) => {
             app::update(&mut model, app::Msg::WeatherError(e.to_string()));
-            ui::splash::draw_status(
+            splash::draw_status(
                 &mut display,
                 4,
                 "Weather FAILED (using cache)",
@@ -230,35 +268,103 @@ fn main() {
     let backend = EmbeddedBackend::new(
         &mut display,
         EmbeddedBackendConfig {
-            font_regular: FONT_10X20,
+            // 9x15 Unicode font: 35x11 cells on the 320x172 LCD, big enough to read from a distance.
+            font_regular: fonts::MONO_9X15,
+            font_bold: Some(fonts::MONO_9X15_BOLD),
             ..EmbeddedBackendConfig::default()
         },
     );
     let mut term = Terminal::new(backend).unwrap();
+    // 9x15 font: 35x11 cells; the compact layout has seven big pages
+    let screen = {
+        let size = term.size().unwrap();
+        ratatui::layout::Rect::new(0, 0, size.width, size.height)
+    };
 
     // ── Event loop ──────────────────────────────────────────────────
     let button = PinDriver::input(p.pins.gpio9).unwrap();
     let mut btn_prev = false;
     let mut ticks: u32 = 0;
     let mut last_fetch: u32 = 0;
+    let mut ui_state = UiState {
+        offline: model.error.is_some(),
+        // the theme chosen last time (hold BOOT to change it)
+        theme: nvs_store
+            .get_u8(THEME_KEY)
+            .ok()
+            .flatten()
+            .map_or(0, usize::from)
+            % weathertrack_tui_ui::theme_count(),
+        ..UiState::default()
+    };
+    let mut pressed_at: Option<u32> = None;
+    let mut view = ViewModel::from_model(&model, HOURS);
+    publish(&server, &view);
+    let mut redraw = true;
 
     loop {
-        // Input
+        // A place chosen on the web page
+        // The list of saved places was changed on the web page: keep it in flash
+        if let Some(list) = server.as_ref().and_then(PlaceServer::take_saved) {
+            place::save_saved(&mut nvs_store, &list);
+        }
+        if let Some(new_choice) = server.as_ref().and_then(PlaceServer::take_choice) {
+            place::save_choice(&mut nvs_store, &new_choice);
+            choice = new_choice;
+            let (now_at, src) = place::resolve(
+                pinned.clone(),
+                &choice,
+                Place::new(model.lat, model.lon, &model.location),
+                default_place.clone(),
+            );
+            source = src;
+            (cfg.lat, cfg.lon, cfg.location) = (now_at.lat, now_at.lon, now_at.name.clone());
+            nvs::save_config(&mut nvs_store, &cfg);
+            (model.lat, model.lon, model.location) = (now_at.lat, now_at.lon, now_at.name.clone());
+            model.place_source = source;
+            if let Some(s) = &server {
+                s.set_place(now_at, source);
+            }
+            view = ViewModel::from_model(&model, HOURS);
+            publish(&server, &view);
+            redraw = true;
+            last_fetch = ticks.wrapping_sub(REFRESH_MS); // fetch the new place right away
+        }
+
+        // Input: a short BOOT press flips to the next page, holding it (>= 0.8 s) the next theme
         let btn = button.is_low();
         if btn && !btn_prev {
-            app::update(&mut model, app::Msg::NextPage);
+            pressed_at = Some(ticks);
+        }
+        if !btn && btn_prev {
+            let held = pressed_at.take().map_or(0, |t| ticks.wrapping_sub(t));
+            if held >= HOLD_MS {
+                ui_state.next_theme();
+                let _ = nvs_store.set_u8(THEME_KEY, ui_state.theme as u8);
+                log::info!(
+                    "theme -> {}",
+                    weathertrack_tui_ui::theme_name(ui_state.theme)
+                );
+            } else {
+                ui_state.next_page(screen);
+            }
+            redraw = true;
         }
         btn_prev = btn;
 
         // Render
-        if model.dirty {
-            term.draw(|f| ui::view(f, &model)).unwrap();
-            model.dirty = false;
+        if redraw {
+            term.draw(|f| weathertrack_tui_ui::draw(f, &view, &ui_state))
+                .unwrap();
+            redraw = false;
         }
 
         // Auto-refresh
         if ticks.wrapping_sub(last_fetch) >= REFRESH_MS {
             led::set_led(0, 0, 255, &mut led_drv);
+            ui_state.refreshing = true;
+            term.draw(|f| weathertrack_tui_ui::draw(f, &view, &ui_state))
+                .unwrap();
             match net::fetch_weather(model.lat, model.lon, FORECAST_DAYS) {
                 Ok(f) => {
                     // Update cache
@@ -275,13 +381,19 @@ fn main() {
                         }
                     }
                     app::update(&mut model, app::Msg::WeatherLoaded(Box::new(f)));
+                    ui_state.offline = false;
                     led::set_led(0, 255, 0, &mut led_drv);
                 }
                 Err(e) => {
                     app::update(&mut model, app::Msg::WeatherError(e.to_string()));
+                    ui_state.offline = true;
                     led::set_led(255, 165, 0, &mut led_drv);
                 }
             }
+            ui_state.refreshing = false;
+            view = ViewModel::from_model(&model, HOURS);
+            publish(&server, &view);
+            redraw = true;
             last_fetch = ticks;
         }
 

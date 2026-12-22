@@ -5,14 +5,15 @@ import "fonts/NotoSans-Regular.ttf";
 import "fonts/NotoSans-Bold.ttf";
 
 import { Theme } from "theme.slint";
-import { CurrentData, HourData, DayData, AlertData } from "types.slint";
+import { CurrentData, HourData, DayData, AlertData, PlaceData, PlaceResult } from "types.slint";
 import { TodayPage } from "pages/today.slint";
 import { HourlyPage } from "pages/hourly.slint";
 import { WeekPage } from "pages/week.slint";
 import { DetailsPage } from "pages/details.slint";
+import { PlacePage } from "pages/place.slint";
 import { AlertsPage } from "pages/alerts.slint";
 
-export { CurrentData, HourData, DayData, AlertData }
+export { CurrentData, HourData, DayData, AlertData, PlaceData, PlaceResult }
 
 component TabButton inherits Rectangle {
     in property <string> label;
@@ -61,6 +62,7 @@ export component WeatherApp inherits Window {
     in property <float> loading-progress: 0;
 
     in property <CurrentData> current;
+    in property <PlaceData> place;
     in property <[HourData]> hours;
     in property <[DayData]> days;
     in property <[AlertData]> alerts;
@@ -72,7 +74,31 @@ export component WeatherApp inherits Window {
     in property <float> week-min;
     in property <float> week-max;
 
+    // Shown when the last refresh failed or the data comes from the flash cache.
+    in property <bool> offline: false;
+    in property <bool> refreshing: false;
+    callback refresh();
+
+    // On-screen city search (Place tab): the keyboard edits `query` in the page itself.
+    in property <[PlaceResult]> results;
+    in property <string> search-status;
+    in property <string> query;
+    callback key(string);
+    callback backspace();
+    callback clear();
+    callback search(string);
+    callback choose(int);
+    callback use-network();
+    in property <[PlaceResult]> saved;
+    in-out property <bool> searching: false;
+    in property <int> selected: -1;
+    in property <bool> can-save: true;
+    callback save-current();
+    callback forget(int);
+    callback choose-saved(int);
+
     in-out property <int> tab: 0;
+    property <length> swipe-from: 0px;
 
     width: 1024px;
     height: 600px;
@@ -156,13 +182,44 @@ export component WeatherApp inherits Window {
             font-family: Theme.font;
             font-size: 14px;
         }
-        Text {
-            x: parent.width - 28px - self.width;
+        // Offline / cached-data banner
+        if root.offline: Rectangle {
+            x: parent.width - 28px - 150px - 14px - 300px;
+            y: 14px;
+            width: 300px;
+            height: 36px;
+            border-radius: 18px;
+            background: Theme.warm.with-alpha(0.22);
+            Text {
+                text: "Offline · " + root.current.updated;
+                color: Theme.warm;
+                font-family: Theme.font;
+                font-size: 16px;
+                font-weight: 700;
+            }
+        }
+
+        // Refresh button
+        Rectangle {
+            x: parent.width - 28px - 150px;
             y: 12px;
-            text: root.tab == 0 ? "Today" : root.tab == 1 ? "Hourly" : root.tab == 2 ? "7-day forecast" : root.tab == 3 ? "Details" : "Alerts";
-            color: Theme.muted;
-            font-family: Theme.font;
-            font-size: 22px;
+            width: 150px;
+            height: 40px;
+            border-radius: 20px;
+            background: refresh-touch.pressed ? Theme.card-hi : Theme.card;
+            border-width: 1px;
+            border-color: Theme.card-border;
+            Text {
+                text: root.refreshing ? "Refreshing…" : "Refresh";
+                color: root.refreshing ? Theme.muted : Theme.accent;
+                font-family: Theme.font;
+                font-size: 18px;
+                font-weight: 700;
+            }
+            refresh-touch := TouchArea {
+                enabled: !root.refreshing;
+                clicked => { root.refresh(); }
+            }
         }
     }
 
@@ -182,7 +239,43 @@ export component WeatherApp inherits Window {
         }
         if root.tab == 2: WeekPage { days: root.days; week-min: root.week-min; week-max: root.week-max; }
         if root.tab == 3: DetailsPage { cur: root.current; arc: root.sun-arc; }
-        if root.tab == 4: AlertsPage { alerts: root.alerts; }
+        if root.tab == 4: PlacePage {
+            place: root.place;
+            results: root.results;
+            status: root.search-status;
+            query: root.query;
+            key(k) => { root.key(k); }
+            backspace => { root.backspace(); }
+            clear => { root.clear(); }
+            search(q) => { root.search(q); }
+            choose(i) => { root.choose(i); }
+            use-network => { root.use-network(); }
+            saved: root.saved;
+            searching <=> root.searching;
+            selected: root.selected;
+            can-save: root.can-save;
+            save-current => { root.save-current(); }
+            forget(i) => { root.forget(i); }
+            choose-saved(i) => { root.choose-saved(i); }
+        }
+        if root.tab == 5: AlertsPage { alerts: root.alerts; }
+
+        // Swipe left/right to change tab (the pages have no touch targets of their own).
+        TouchArea {
+            // the Place page has its own touch targets (the keyboard)
+            enabled: root.tab != 4;
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down) {
+                    root.swipe-from = self.mouse-x;
+                } else if (e.kind == PointerEventKind.up) {
+                    if (self.mouse-x - root.swipe-from < -120px && root.tab < 5) {
+                        root.tab += 1;
+                    } else if (self.mouse-x - root.swipe-from > 120px && root.tab > 0) {
+                        root.tab -= 1;
+                    }
+                }
+            }
+        }
     }
 
     // ── Tab bar ──────────────────────────────────────────────────
@@ -201,7 +294,8 @@ export component WeatherApp inherits Window {
             TabButton { label: "Hourly";  active: root.tab == 1; tapped => { root.tab = 1; } }
             TabButton { label: "7 Days";  active: root.tab == 2; tapped => { root.tab = 2; } }
             TabButton { label: "Details"; active: root.tab == 3; tapped => { root.tab = 3; } }
-            TabButton { label: "Alerts";  active: root.tab == 4; badge: root.alerts.length; tapped => { root.tab = 4; } }
+            TabButton { label: "Place";   active: root.tab == 4; tapped => { root.tab = 4; } }
+            TabButton { label: "Alerts";  active: root.tab == 5; badge: root.alerts.length; tapped => { root.tab = 5; } }
         }
     }
 }

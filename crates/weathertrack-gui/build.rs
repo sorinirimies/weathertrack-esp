@@ -26,6 +26,21 @@ fn main() {
             if let Some(name) = loc.get("name").and_then(|v| v.as_str()) {
                 println!("cargo:rustc-env=DEFAULT_LOCATION={name}");
             }
+            // `fixed = true` pins the place; otherwise it is only the fallback for a failed lookup.
+            if loc.get("fixed").and_then(|v| v.as_bool()) == Some(true) {
+                println!("cargo:rustc-env=LOCATION_FIXED=true");
+            }
+        }
+        // `[mqtt] host = "192.168.1.23"` turns on the MQTT page and the connection.
+        if let Some(mqtt) = config.get("mqtt") {
+            for (key, var) in [("host", "MQTT_HOST"), ("username", "MQTT_USER"), ("password", "MQTT_PASS")] {
+                if let Some(v) = mqtt.get(key).and_then(|v| v.as_str()) {
+                    println!("cargo:rustc-env={var}={v}");
+                }
+            }
+            if let Some(port) = mqtt.get("port").and_then(|v| v.as_integer()) {
+                println!("cargo:rustc-env=MQTT_PORT={port}");
+            }
         }
         println!("cargo:rerun-if-changed={}", config_path.display());
     } else {
@@ -46,7 +61,9 @@ fn main() {
     // ── Slint compilation ───────────────────────────────────────
     let slint_config = slint_build::CompilerConfiguration::new()
         .embed_resources(slint_build::EmbedResourcesKind::EmbedForSoftwareRenderer);
-    slint_build::compile_with_config("ui/weather.slint", slint_config).unwrap();
+    slint_build::compile_with_config("ui/app.slint", slint_config).unwrap();
+    println!("cargo:rerun-if-changed=ui");
+    println!("cargo:rerun-if-changed=../weathertrack-view/slint");
 
     embuild::espidf::sysenv::output();
 }

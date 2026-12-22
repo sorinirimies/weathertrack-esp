@@ -1,0 +1,22 @@
+[package]
+name = "weathertrack-tui-ui"
+description = "Responsive ratatui weather UI shared by the C6 (compact) and P4 (wide) terminals"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[dependencies]
+ratatui = { version = "0.30", default-features = false }
+weathertrack-view = { workspace = true }
+# https://github.com/sorinirimies/tui-chart — line/area, lollipop, gauge and sparkline widgets
+# Themes: https://github.com/sorinirimies/tui-nuances (also what tui-chart themes with)
+tui-nuances = "0.1"
+tui-chart = { version = "0.6", default-features = false, features = ["theme"] }
+
+[lints]
+workspace = true

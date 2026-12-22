@@ -1,4 +1,4 @@
-# WeatherTrack (esp32-c6-weathertrack) — task runner
+# WeatherTrack (weathertrack-esp) — task runner
 # Recipes run in Nushell; anything longer than a line lives in scripts/*.nu (tested).
 # Install: cargo install just nu git-cliff   — then `just install-tools`
 # Usage:   just <task>
@@ -40,6 +40,14 @@ build-release:
 gen-sdkconfig:
     nu scripts/esp.nu gen-sdkconfig
 
+# ESP32-S3 (headless, web dashboard): needs the Xtensa toolchain (`espup install --targets esp32s3`).
+build-s3-release:
+    nu scripts/esp.nu gen-sdkconfig-s3
+    bash -c '. ~/export-esp.sh && cd crates/weathertrack-s3 && cargo build --release'
+
+flash-s3 port="": build-s3-release
+    nu scripts/esp.nu flash-s3 --port "{{ port }}"
+
 # Build the TUI firmware (ESP32-C6)
 build-tui: gen-sdkconfig
     cd crates/weathertrack-tui; cargo build
@@ -55,6 +63,14 @@ build-tui-release: gen-sdkconfig
 # Release build of the GUI firmware
 build-gui-release: gen-sdkconfig
     cd crates/weathertrack-gui; cargo build --release
+
+# Flash the GUI firmware (ESP32-C6, release) and open the serial monitor; port optional
+flash-gui port="": build-gui-release
+    nu scripts/esp.nu flash-c6 gui --port "{{ port }}"
+
+# Flash the TUI firmware (ESP32-C6, release) and open the serial monitor; port optional
+flash-tui port="": build-tui-release
+    nu scripts/esp.nu flash-c6 tui --port "{{ port }}"
 
 # Flash and monitor the TUI firmware (ESP32-C6)
 run-tui: gen-sdkconfig
@@ -77,9 +93,53 @@ check-firmware: build-tui-release build-gui-release build-p4-release
 
 # ── ESP32-P4 · Waveshare 7" touch (crates/weathertrack-p4) ────────────────────
 
-# Render every P4 UI tab to PNG on the host (no hardware needed) → target/p4-ui/
+# Render every P4 Slint page to PNG on the host (no hardware needed) → target/p4-ui/
 preview-p4:
     cd crates/weathertrack-p4-preview; cargo run --release -- ../../target/p4-ui
+
+# Render every C6 Slint page (320x172, shown 3x) to PNG → target/gui-ui/
+preview-gui:
+    cd crates/weathertrack-gui-preview; cargo run --release -- ../../target/gui-ui
+
+# Render the terminal UI for both screens (C6 compact, P4 wide) through mousefood → target/tui-ui/
+preview-tui:
+    cd crates/weathertrack-tui-preview; cargo run --release -- ../../target/tui-ui
+
+# Render the terminal UI in every selectable theme → target/tui-ui/themes/
+preview-themes:
+    cd crates/weathertrack-tui-preview; with-env {THEMES: "1"} { cargo run --release -- ../../target/tui-ui }
+
+# Run the web app (Topcoat): weather for any place, one place for all your devices, kept in sync
+web *args:
+    cd crates/weathertrack-web; cargo run --release -- {{ args }}
+
+# Write the device's web pages with sample data to target/site/ (open weather.html in a browser)
+preview-web:
+    cargo run -q -p weathertrack-view --example site -- target/site
+
+# Refresh the screenshots in docs/screenshots/ from the previews
+screenshots: preview-p4 preview-gui preview-tui preview-themes
+    nu scripts/screenshots.nu
+
+# Build the P4 firmware with the screenshot endpoint (release; for `just screenshots-p4`)
+build-p4-shots: gen-sdkconfig-p4
+    cd crates/weathertrack-p4; cargo build --release --features shots
+
+# Same, with the terminal UI
+build-p4-tui-shots: gen-sdkconfig-p4
+    cd crates/weathertrack-p4; cargo build --release --no-default-features --features tui,shots
+
+# Flash the Slint screenshot build (then: just screenshots-p4 <ip> slint)
+flash-p4-shots port="": build-p4-shots
+    nu scripts/esp.nu flash-p4 --port "{{ port }}"
+
+# Flash the terminal-UI screenshot build (then: just screenshots-p4 <ip> tui)
+flash-p4-tui-shots port="": build-p4-tui-shots
+    nu scripts/esp.nu flash-p4 --port "{{ port }}"
+
+# Screenshots of the real P4 screen into docs/screenshots (ui: slint or tui)
+screenshots-p4 ip ui:
+    nu scripts/p4_shots.nu {{ ip }} {{ ui }}
 
 # Generate crates/weathertrack-p4/sdkconfig.defaults (absolute partition path)
 gen-sdkconfig-p4:
@@ -93,13 +153,17 @@ build-p4: gen-sdkconfig-p4
 build-p4-release: gen-sdkconfig-p4
     cd crates/weathertrack-p4; cargo build --release
 
+# Build the P4 firmware with the terminal UI (ratatui) instead of Slint (release)
+build-p4-tui-release: gen-sdkconfig-p4
+    cd crates/weathertrack-p4; cargo build --release --no-default-features --features tui
+
 # Flash the release firmware to the P4 and open the serial monitor
 flash-p4 port="": build-p4-release
     nu scripts/esp.nu flash-p4 --port "{{ port }}"
 
-# Back up the parts of the P4 flash worth keeping before overwriting it (≈10 min, USB is slow)
-backup-p4 port="":
-    nu scripts/esp.nu backup-p4 --port "{{ port }}"
+# Back up the parts of the board's flash worth keeping before overwriting them (any chip; USB is slow: minutes)
+backup port="":
+    nu scripts/esp.nu backup --port "{{ port }}"
 
 # ── Test & quality ────────────────────────────────────────────────────────────
 
@@ -145,11 +209,11 @@ check-all: fmt
 
 # Security: known vulnerabilities (cargo install cargo-audit)
 audit:
-    cargo audit
+    nu scripts/ci/security.nu audit
 
 # Security: licenses, advisories, bans, sources (cargo install cargo-deny)
 deny:
-    cargo deny check
+    nu scripts/ci/security.nu deny
 
 # Dependencies nothing uses (cargo install cargo-machete; the gate runs it too)
 unused-deps:

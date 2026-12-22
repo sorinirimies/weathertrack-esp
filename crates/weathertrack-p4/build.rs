@@ -26,6 +26,10 @@ fn main() {
             if let Some(name) = loc.get("name").and_then(|v| v.as_str()) {
                 println!("cargo:rustc-env=DEFAULT_LOCATION={name}");
             }
+            // `fixed = true` pins the place; otherwise it is only the fallback for a failed lookup.
+            if loc.get("fixed").and_then(|v| v.as_bool()) == Some(true) {
+                println!("cargo:rustc-env=LOCATION_FIXED=true");
+            }
         }
         println!("cargo:rerun-if-changed={}", config_path.display());
     } else {
@@ -38,10 +42,14 @@ fn main() {
     }
 
     // ── Slint compilation ───────────────────────────────────────
-    let slint_config = slint_build::CompilerConfiguration::new()
-        .embed_resources(slint_build::EmbedResourcesKind::EmbedForSoftwareRenderer);
-    slint_build::compile_with_config("ui/app.slint", slint_config).unwrap();
-    println!("cargo:rerun-if-changed=ui");
+    // The Slint UI is compiled only when that feature is on (the `tui` build needs no .slint).
+    if std::env::var_os("CARGO_FEATURE_SLINT_UI").is_some() {
+        let slint_config = slint_build::CompilerConfiguration::new()
+            .embed_resources(slint_build::EmbedResourcesKind::EmbedForSoftwareRenderer);
+        slint_build::compile_with_config("ui/app.slint", slint_config).unwrap();
+        println!("cargo:rerun-if-changed=ui");
+        println!("cargo:rerun-if-changed=../weathertrack-view/slint");
+    }
 
     embuild::espidf::sysenv::output();
 }
